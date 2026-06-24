@@ -40,3 +40,12 @@ ans - The C10k problem is the challenge of handling 10,000 concurrent client con
 The term comes from “C10k” = “concurrent 10 thousand.” The core issue is not raw throughput, but managing many open sockets at once without wasting CPU or memory on one-thread-per-connection designs. Older server models often used a separate thread or process per client, which breaks down at that scale.
 
 Common solutions include event-driven I/O and multiplexing mechanisms such as select, poll, epoll on Linux, or kqueue on BSD/macOS. Modern servers often combine non-blocking sockets with an event loop, so one thread can supervise thousands of idle or lightly active connections.
+
+
+
+cd /Users/namantulsyan/Documents/Projects/http-server
+docker run -it --name c-dev -v "$(pwd)":/app -p 8080:8080 gcc:latest bash
+
+
+gcc -Wall -Wextra -o server server.c -lpthread
+./server
