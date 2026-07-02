@@ -43,9 +43,26 @@ Common solutions include event-driven I/O and multiplexing mechanisms such as se
 
 
 
-cd /Users/namantulsyan/Documents/Projects/http-server
-docker run -it --name c-dev -v "$(pwd)":/app -p 8080:8080 gcc:latest bash
+docker build -t http-server-dev . 
+// use build only when you change something in Dockerfile
 
 
-gcc -Wall -Wextra -o server server.c -lpthread
+to start the container
+
+```
+docker run -it \
+--name http-server \
+-v "$(pwd)":/app \
+-w /app \
+-p 8080:8080 \
+http-server-dev
+```
+
+to start docker container
+docker start -ai http-server-dev-container
+
+to run inside docker
+gcc -Wall -Wextra -Wpedantic -g \
+-o server server.c -pthread
+
 ./server
