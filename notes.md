@@ -66,3 +66,8 @@ gcc -Wall -Wextra -Wpedantic -g \
 -o server server.c -pthread
 
 ./server
+
+
+
+## Level Triggered
+we are using EPOLLIN which is level triggered, means linux will keep reminding if the file_descriptor has something to read. let server_fd has 3 client A B C. epoll_wait will keep reminding until all 3 gets accepted.
