@@ -71,3 +71,11 @@ gcc -Wall -Wextra -Wpedantic -g \
 
 ## Level Triggered
 we are using EPOLLIN which is level triggered, means linux will keep reminding if the file_descriptor has something to read. let server_fd has 3 client A B C. epoll_wait will keep reminding until all 3 gets accepted.
+
+## Edege Triggering
+level triggering keep notifying if fd has something to read, but edge trigger notify only when state change from empty to non-empty. so if kernal's recieving buffer has 10 bytes. you read 4 bytes, it has still 6 bytes to read. level triggering will keep notifying untill you read complete 10 bytes. but edge triggering will not notify you again, as it's state is not changing, it was non-empty and now also it is non-empty
+
+## Does one read() always return one http request ? (Partial Read Case)
+- not necessarily, TCP connection read byte stream of packets send over network. read return the number of byte currently available in socket, so it may require multiple read to get one complete http request. And it may also be case that one read can have multiple http request if connection is persistant.
+- Similary partial write works, you run write(), it write the response in linux send buffer, if send buffer is full, you can't write response, so you have to do multiple write. in this case write returns -1 with errorno = EAGAIN
+

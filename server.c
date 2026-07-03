@@ -14,6 +14,19 @@
 #define BUFFER_SIZE 4096
 #define MAX_EVENTS 64
 
+typedef struct client
+{
+	int fd;
+	char read_buffer[BUFFER_SIZE * 4]; // Buffer to store incoming data from the client
+	size_t read_len;				   // Length of data currently in the read_buffer
+
+	char write_buffer[BUFFER_SIZE * 16]; // Buffer to store data to be sent to the client
+	size_t write_len;					 // Length of data currently in the write_buffer
+	size_t write_offset;				 // Offset to track how much data has been sent from the write_buffer
+
+	bool request_complete; // Flag to indicate if the request has been fully received
+} client_t;
+
 int make_socket_non_blocking(int fd)
 {
 	int flags = fcntl(fd, F_GETFL, 0);
@@ -33,38 +46,69 @@ int make_socket_non_blocking(int fd)
 	return 0;
 }
 
-void handle_client(int client_fd, int epoll_fd)
+void disconnect_client(client_t *client, int epoll_fd)
 {
+	int client_fd = client->fd;
+	epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
+	free(client);
+	close(client_fd);
+}
+
+bool handle_read_client(client_t *client, int epoll_fd)
+{
+	int client_fd = client->fd;
 	char buffer[BUFFER_SIZE] = {0};
-	ssize_t bytes_read = read(client_fd, buffer, BUFFER_SIZE - 1); // -1 to leave space for null terminator
-	if (bytes_read < 0)
-	{	
-		if(errno == EAGAIN)
-		{
-			return; // No data available right now, try again later
-		}
-		perror("read failed");
-		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-		close(client_fd);
-		return;
-	}
 
-	if(bytes_read == 0) // Client closed the connection
+	while (1)
 	{
-		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-		close(client_fd);
-		return;
-	}
+		ssize_t bytes_read = read(client_fd, buffer, BUFFER_SIZE - 1); // -1 to leave space for null terminator
+		if (bytes_read > 0)
+		{
+			if (client->read_len + bytes_read >= sizeof(client->read_buffer))
+			{
+				fprintf(stderr, "Request too large\n");
+				disconnect_client(client, epoll_fd);
+				return false;
+			}
 
-	printf("Received request:\n%s\n", buffer);
+			memcpy(client->read_buffer + client->read_len, buffer, bytes_read); // copy the read bytes into the client buffer
+			client->read_len += bytes_read;
+
+			if (strstr(client->read_buffer, "\r\n\r\n") != NULL) // Check for end of HTTP headers
+			{
+				client->request_complete = true;
+				return true; // End of request headers reached
+			}
+		}
+		else if (bytes_read < 0)
+		{
+			if (errno == EAGAIN)
+			{
+				return false; // no more data to read
+			}
+			perror("read failed");
+			disconnect_client(client, epoll_fd);
+			return false;
+		}
+
+		else if (bytes_read == 0) // Client closed the connection
+		{
+			disconnect_client(client, epoll_fd);
+			return false;
+		}
+	}
+}
+
+void build_response(client_t *client, int epoll_fd)
+{
+	printf("Received request:\n%s\n", client->read_buffer);
 
 	char method[16] = {0};
 	char path[256] = {0};
-	if (sscanf(buffer, "%15s %255s", method, path) != 2)
+	if (sscanf(client->read_buffer, "%15s %255s", method, path) != 2)
 	{
 		perror("sscanf failed");
-		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-		close(client_fd);
+		disconnect_client(client, epoll_fd);
 		return;
 	}
 
@@ -72,17 +116,16 @@ void handle_client(int client_fd, int epoll_fd)
 
 	if (strstr(path, "..") != NULL)
 	{
-		char header[BUFFER_SIZE] = {0};
-		int header_len = snprintf(header, sizeof(header),
+		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
 								  "HTTP/1.1 400 Bad Request\r\n"
 								  "Content-Type: text/plain\r\n"
 								  "Content-Length: %ld\r\n"
 								  "\r\n",
 								  strlen("400 Bad Request"));
-		write(client_fd, header, header_len);
-		write(client_fd, "400 Bad Request", strlen("400 Bad Request"));
-		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-		close(client_fd);
+
+		snprintf(client->write_buffer + header_len, sizeof(client->write_buffer) - header_len, "400 Bad Request");
+		client->write_len = header_len + strlen("400 Bad Request");
+
 		return;
 	}
 
@@ -142,17 +185,16 @@ void handle_client(int client_fd, int epoll_fd)
 	if (file == NULL)
 	{
 		perror("fopen failed");
-		char header[BUFFER_SIZE] = {0};
-		int header_len = snprintf(header, sizeof(header),
+		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
 								  "HTTP/1.1 404 Not Found\r\n"
 								  "Content-Type: text/plain\r\n"
 								  "Content-Length: %ld\r\n"
 								  "\r\n",
 								  strlen("404 Not Found"));
-		write(client_fd, header, header_len);
-		write(client_fd, "404 Not Found", strlen("404 Not Found"));
-		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-		close(client_fd);
+		snprintf(client->write_buffer + header_len, sizeof(client->write_buffer) - header_len, "404 Not Found");
+		client->write_len = header_len + strlen("404 Not Found");
+
+		return;
 	}
 	else
 	{
@@ -162,8 +204,6 @@ void handle_client(int client_fd, int epoll_fd)
 		{
 			perror("ftell failed");
 			fclose(file);
-			epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-			close(client_fd);
 			return;
 		}
 		fseek(file, 0, SEEK_SET);
@@ -173,8 +213,6 @@ void handle_client(int client_fd, int epoll_fd)
 		{
 			perror("malloc failed");
 			fclose(file);
-			epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-			close(client_fd);
 			return;
 		}
 
@@ -184,28 +222,76 @@ void handle_client(int client_fd, int epoll_fd)
 			perror("fread failed");
 			free(file_content);
 			fclose(file);
-			epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-			close(client_fd);
 			return;
 		}
 		file_content[file_size] = '\0'; // Null-terminate the content for safety
 		fclose(file);
 
-		char header[BUFFER_SIZE] = {0};
-		int header_len = snprintf(header, sizeof(header),
+		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
 								  "HTTP/1.1 200 OK\r\n"
 								  "Content-Type: %s\r\n"
 								  "Content-Length: %ld\r\n"
 								  "\r\n",
 								  content_type, file_size);
-
-		write(client_fd, header, header_len);
-		write(client_fd, file_content, file_size);
+		if (header_len < 0 || header_len >= sizeof(client->write_buffer))
+		{
+			fprintf(stderr, "Header too large\n");
+			free(file_content);
+			return;
+		}
+		memcpy(client->write_buffer + header_len, file_content, file_size);
+		client->write_len = header_len + file_size;
 		free(file_content);
-		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-		close(client_fd);
 	}
 
+	// enable EPOLLOUT event for the client socket to notify when it's ready to send data
+	struct epoll_event event;
+	event.events = EPOLLIN | EPOLLOUT | EPOLLET; // use edge-triggered mode for the client socket
+	event.data.ptr = client;					 // store the client struct pointer in the event
+
+	if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client->fd, &event) == -1) // modify the client socket in the epoll instance
+	{
+		perror("epoll_ctl failed");
+		disconnect_client(client, epoll_fd);
+		return;
+	}
+}
+
+void handle_write_client(client_t *client, int epoll_fd)
+{
+	int client_fd = client->fd;
+
+	while (client->write_offset < client->write_len)
+	{
+		ssize_t bytes_written = write(client_fd, client->write_buffer + client->write_offset, client->write_len - client->write_offset);
+		if (bytes_written < 0)
+		{
+			if (errno == EAGAIN)
+			{
+				return; // no more space in the socket buffer
+			}
+			perror("write failed");
+			disconnect_client(client, epoll_fd);
+			return;
+		}
+		client->write_offset += bytes_written;
+	}
+
+	// disable EPOLLOUT event for the client socket after sending the response
+	struct epoll_event event;
+	event.events = EPOLLIN | EPOLLET;								 // use edge-triggered mode for the client socket
+	event.data.ptr = client;										 // store the client struct pointer in the event
+	if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client_fd, &event) == -1) // modify the client socket in the epoll instance
+	{
+		perror("epoll_ctl failed");
+		disconnect_client(client, epoll_fd);
+		return;
+	}
+
+	if (client->write_offset >= client->write_len)
+	{
+		disconnect_client(client, epoll_fd);
+	}
 }
 
 int main()
@@ -282,33 +368,77 @@ int main()
 		{
 			if (events[i].data.fd == server_fd) // if the event is on the server socket, it means a new client is trying to connect
 			{
-				struct sockaddr_in client_address;
-				socklen_t client_address_len = sizeof(client_address);
-				int client_fd = accept(server_fd, (struct sockaddr *)&client_address, &client_address_len); // accept the new connection
-				if (client_fd == -1)
+				while (1) // accept all incoming connections
 				{
-					perror("accept failed");
-					continue;
-				}
+					struct sockaddr_in client_address;
+					socklen_t client_address_len = sizeof(client_address);
+					int client_fd = accept(server_fd, (struct sockaddr *)&client_address, &client_address_len); // accept the new connection
+					if (client_fd == -1)
+					{
+						if (errno == EAGAIN || errno == EWOULDBLOCK)
+						{
+							// We have processed all incoming connections.
+							break;
+						}
+						else
+						{
+							perror("accept failed");
+							break;
+						}
+					}
 
-				if (make_socket_non_blocking(client_fd) == -1) // make the client socket non-blocking
-				{
-					close(client_fd);
-					continue;
-				}
-				
-				event.events = EPOLLIN; // we are interested in read events on the client socket
-				event.data.fd = client_fd;
-				if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &event) == -1) // add the client socket to the epoll instance
-				{
-					perror("epoll_ctl failed");
-					close(client_fd);
-					continue;
+					client_t *new_client = malloc(sizeof(client_t)); // allocate memory for the new client
+					if (new_client == NULL)
+					{
+						perror("malloc failed");
+						close(client_fd);
+						continue;
+					}
+					new_client->fd = client_fd;
+					new_client->read_len = 0;
+					new_client->write_len = 0;
+					new_client->write_offset = 0;
+					new_client->request_complete = false;
+
+					if (make_socket_non_blocking(client_fd) == -1) // make the client socket non-blocking
+					{
+						close(client_fd);
+						continue;
+					}
+
+					event.events = EPOLLIN | EPOLLET;								 // use edge-triggered mode for the client socket
+					event.data.ptr = new_client;									 // store the client struct pointer in the event data
+					if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &event) == -1) // add the client socket to the epoll instance
+					{
+						perror("epoll_ctl failed");
+						disconnect_client(new_client, epoll_fd);
+						continue;
+					}
 				}
 			}
 			else // if the event is on a client socket, it means there is data to read from the client
 			{
-				handle_client(events[i].data.fd, epoll_fd); // handle the client request
+				if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) // if the event is an error or hang up event
+				{
+					client_t *client = events[i].data.ptr;
+					disconnect_client(client, epoll_fd);
+					continue;
+				}
+
+				if (events[i].events & EPOLLIN) // if the event is a read event
+				{
+					client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
+					if (handle_read_client(client, epoll_fd))		   // read data from the client
+					{
+						build_response(client, epoll_fd); // build the response for the client
+					}
+				}
+
+				if (events[i].events & EPOLLOUT) // if the event is a write event
+				{
+					client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
+					handle_write_client(client, epoll_fd);			   // write data to the client
+				}
 			}
 		}
 	}
