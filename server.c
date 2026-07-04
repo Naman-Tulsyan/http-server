@@ -20,14 +20,16 @@
 
 typedef enum
 {
-	CLIENT_WAITING,
-	CLIENT_REQUEST_READY,
-	CLIENT_DISCONNECTED
+	CLIENT_READING,
+	CLIENT_BUILDING_RESPONSE,
+	CLIENT_WRITING,
+	CLIENT_CLOSING
 } client_state_t;
 
 typedef struct client
 {
 	int fd;
+	client_state_t state;
 
 	char read_buffer[BUFFER_SIZE * 4]; // Buffer to store incoming data from the client
 	size_t read_len;				   // Length of data currently in the read_buffer
@@ -36,7 +38,6 @@ typedef struct client
 	size_t write_len;					 // Length of data currently in the write_buffer
 	size_t write_offset;				 // Offset to track how much data has been sent from the write_buffer
 
-	bool in_worker; // Flag to indicate if the client is currently being processed by a worker thread
 } client_t;
 
 typedef struct
@@ -57,6 +58,13 @@ typedef struct
 } task_queue_t;
 
 task_queue_t task_queue;
+
+void reset_client(client_t *client)
+{
+	client->read_len = 0;
+	client->write_len = 0;
+	client->write_offset = 0;
+}
 
 void disconnect_client(client_t *client, int epoll_fd)
 {
@@ -128,6 +136,36 @@ int disable_epollout(int epoll_fd, client_t *client)
 	return 0;
 }
 
+int enable_epollin(int epoll_fd, client_t *client)
+{
+	struct epoll_event event;
+	event.events = EPOLLIN | EPOLLET; // use edge-triggered mode for the client socket
+	event.data.ptr = client;		  // store the client struct pointer in the event
+
+	if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client->fd, &event) == -1) // modify the client socket in the epoll instance
+	{
+		perror("epoll_ctl failed");
+		return -1;
+	}
+
+	return 0;
+}
+
+int disable_epollin(int epoll_fd, client_t *client)
+{
+	struct epoll_event event;
+	event.events = EPOLLOUT | EPOLLET; // use edge-triggered mode for the client socket
+	event.data.ptr = client;		  // store the client struct pointer in the event
+
+	if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client->fd, &event) == -1) // modify the client socket in the epoll instance
+	{
+		perror("epoll_ctl failed");
+		return -1;
+	}
+
+	return 0;
+}
+
 int make_socket_non_blocking(int fd)
 {
 	int flags = fcntl(fd, F_GETFL, 0);
@@ -147,7 +185,7 @@ int make_socket_non_blocking(int fd)
 	return 0;
 }
 
-client_state_t handle_read_client(client_t *client)
+int handle_read_client(client_t *client)
 {
 	int client_fd = client->fd;
 	char buffer[BUFFER_SIZE] = {0};
@@ -160,7 +198,7 @@ client_state_t handle_read_client(client_t *client)
 			if (client->read_len + bytes_read >= sizeof(client->read_buffer))
 			{
 				fprintf(stderr, "Request too large\n");
-				return CLIENT_DISCONNECTED;
+				return -1; // Indicate that the client should be disconnected due to request size
 			}
 
 			memcpy(client->read_buffer + client->read_len, buffer, bytes_read); // copy the read bytes into the client buffer
@@ -169,27 +207,27 @@ client_state_t handle_read_client(client_t *client)
 
 			if (strstr(client->read_buffer, "\r\n\r\n") != NULL) // Check for end of HTTP headers
 			{
-				return CLIENT_REQUEST_READY; // End of request headers reached
+				return 0; // End of request headers reached
 			}
 		}
 		else if (bytes_read < 0)
 		{
 			if (errno == EAGAIN)
 			{
-				return CLIENT_WAITING; // no more data to read
+				return 1; // no more data to read, try again later
 			}
 			perror("read failed");
-			return CLIENT_DISCONNECTED;
+			return -1;
 		}
 
 		else if (bytes_read == 0) // Client closed the connection
 		{
-			return CLIENT_DISCONNECTED;
+			return -1;
 		}
 	}
 }
 
-client_state_t build_response(client_t *client, int epoll_fd)
+int build_response(client_t *client)
 {
 	printf("Received request:\n%s\n", client->read_buffer);
 
@@ -198,7 +236,7 @@ client_state_t build_response(client_t *client, int epoll_fd)
 	if (sscanf(client->read_buffer, "%15s %255s", method, path) != 2)
 	{
 		perror("sscanf failed");
-		return CLIENT_DISCONNECTED;
+		return -1;
 	}
 
 	printf("Method: %s, Path: %s\n", method, path);
@@ -216,12 +254,7 @@ client_state_t build_response(client_t *client, int epoll_fd)
 		client->write_len = header_len + strlen("400 Bad Request");
 		client->write_offset = 0;
 
-		if (enable_epollout(epoll_fd, client) == -1)
-		{
-			return CLIENT_DISCONNECTED;
-		}
-
-		return CLIENT_REQUEST_READY;
+		return 0;
 	}
 
 	char file_path[512] = {0};
@@ -298,7 +331,7 @@ client_state_t build_response(client_t *client, int epoll_fd)
 		{
 			perror("ftell failed");
 			fclose(file);
-			return CLIENT_DISCONNECTED;
+			return -1;
 		}
 		fseek(file, 0, SEEK_SET);
 
@@ -307,7 +340,7 @@ client_state_t build_response(client_t *client, int epoll_fd)
 		{
 			perror("malloc failed");
 			fclose(file);
-			return CLIENT_DISCONNECTED;
+			return -1;
 		}
 
 		long bytes_read = fread(file_content, 1, file_size, file);
@@ -316,7 +349,7 @@ client_state_t build_response(client_t *client, int epoll_fd)
 			perror("fread failed");
 			free(file_content);
 			fclose(file);
-			return CLIENT_DISCONNECTED;
+			return -1;
 		}
 		file_content[file_size] = '\0'; // Null-terminate the content for safety
 		fclose(file);
@@ -331,7 +364,7 @@ client_state_t build_response(client_t *client, int epoll_fd)
 		{
 			fprintf(stderr, "Header too large\n");
 			free(file_content);
-			return CLIENT_DISCONNECTED;
+			return -1;
 		}
 		memcpy(client->write_buffer + header_len, file_content, file_size);
 		client->write_len = header_len + file_size;
@@ -339,15 +372,10 @@ client_state_t build_response(client_t *client, int epoll_fd)
 		free(file_content);
 	}
 
-	if (enable_epollout(epoll_fd, client) == -1)
-	{
-		return CLIENT_DISCONNECTED;
-	}
-
-	return CLIENT_REQUEST_READY;
+	return 0;
 }
 
-client_state_t handle_write_client(client_t *client, int epoll_fd)
+int handle_write_client(client_t *client, int epoll_fd)
 {
 	int client_fd = client->fd;
 
@@ -358,25 +386,15 @@ client_state_t handle_write_client(client_t *client, int epoll_fd)
 		{
 			if (errno == EAGAIN)
 			{
-				return CLIENT_WAITING; // no more space in the socket buffer
+				return 1; // no more space in the socket buffer, try again later
 			}
 			perror("write failed");
-			return CLIENT_DISCONNECTED;
+			return -1;
 		}
 		client->write_offset += bytes_written;
 	}
 
-	// disable EPOLLOUT event for the client socket after sending the response
-	if (disable_epollout(epoll_fd, client) == -1)
-	{
-		return CLIENT_DISCONNECTED;
-	}
-
-	if (client->write_offset >= client->write_len)
-	{
-		return CLIENT_DISCONNECTED;
-	}
-	return CLIENT_WAITING;
+	return 0; // All data has been sent
 }
 
 void *worker_thread(void *arg)
@@ -388,10 +406,19 @@ void *worker_thread(void *arg)
 		task_t task = pop_task(&task_queue);
 		client_t *client = task.client;
 
-		client_state_t state = build_response(client, epoll_fd);
-		client->in_worker = false; // Mark the client as not being processed by a worker thread
-		if (state == CLIENT_DISCONNECTED)
+		int state = build_response(client);
+		if (state == -1)
 		{
+			reset_client(client);
+			disconnect_client(client, epoll_fd);
+			continue;
+		}
+
+		client->state = CLIENT_WRITING; // Update the client state to writing
+
+		if(enable_epollout(epoll_fd, client) == -1)
+		{
+			reset_client(client);
 			disconnect_client(client, epoll_fd);
 		}
 	}
@@ -523,6 +550,7 @@ int main()
 					}
 					memset(new_client, 0, sizeof(client_t)); // initialize the new client struct to zero
 					new_client->fd = client_fd;
+					new_client->state = CLIENT_READING; // set the initial state of the new client
 
 					if (make_socket_non_blocking(client_fd) == -1) // make the client socket non-blocking
 					{
@@ -547,31 +575,37 @@ int main()
 				if (events[i].events & (EPOLLERR | EPOLLHUP)) // if the event is an error or hang up event
 				{
 					client_t *client = events[i].data.ptr;
-					if (!client->in_worker)
-						disconnect_client(client, epoll_fd);
+					reset_client(client);
+					disconnect_client(client, epoll_fd);
 					continue;
 				}
 
 				if (events[i].events & EPOLLIN) // if the event is a read event
 				{
 					client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
-					client_state_t state = handle_read_client(client); // read data from the client
+					int state = handle_read_client(client); // read data from the client
 
 					switch (state)
 					{
-					case CLIENT_WAITING:
+					case 1:
 						// No action needed, just wait for more data
 						break;
-					case CLIENT_REQUEST_READY:
+					case 0:
 						// Push the task to the task queue for worker threads to process
 						task_t task;
 						task.client = client;
-						client->in_worker = true; // Mark the client as being processed by a worker thread
+						client->state = CLIENT_BUILDING_RESPONSE; // Update the client state to building response
+						if(disable_epollin(epoll_fd, client) == -1) // disable EPOLLIN to avoid reading more data while processing the request, also to avoid pushing multiple tasks for the same client to the task queue
+						{
+							reset_client(client);
+							disconnect_client(client, epoll_fd);
+							break;
+						}
 						push_task(&task_queue, task, epoll_fd);
 						break;
-					case CLIENT_DISCONNECTED:
-						if (!client->in_worker)
-							disconnect_client(client, epoll_fd);
+					case -1:
+						reset_client(client);
+						disconnect_client(client, epoll_fd);
 						break;
 					}
 				}
@@ -579,17 +613,33 @@ int main()
 				if (events[i].events & EPOLLOUT) // if the event is a write event
 				{
 					client_t *client = (client_t *)events[i].data.ptr;			  // get the client struct pointer from the event data
-					client_state_t state = handle_write_client(client, epoll_fd); // write data to the client
+					int state = handle_write_client(client, epoll_fd); // write data to the client
 
 					switch (state)
 					{
-					case CLIENT_WAITING:
-						// No action needed, just wait for the socket to be ready for writing
-						break;
-					case CLIENT_DISCONNECTED:
-						if (!client->in_worker)
+						case 1:
+							// No action needed, just wait for the next EPOLLOUT event to continue
+							break;
+						case 0:
+							// all data has been sent, reset the client
+							reset_client(client);
+							client->state = CLIENT_READING; // Update the client state to reading
+							if(disable_epollout(epoll_fd, client) == -1) // disable EPOLLOUT to avoid writing more data while waiting for the next request, also to avoid pushing multiple tasks for the same client to the task queue
+							{
+								reset_client(client);
+								disconnect_client(client, epoll_fd);
+							}
+							if(enable_epollin(epoll_fd, client) == -1) // enable EPOLLIN to read the next request from the client
+							{
+								reset_client(client);
+								disconnect_client(client, epoll_fd);
+							}
+							break;
+						case -1:
+							// an error occurred while writing, reset the client and disconnect
+							reset_client(client);
 							disconnect_client(client, epoll_fd);
-						break;
+							break;
 					}
 				}
 			}
