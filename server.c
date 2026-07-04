@@ -10,10 +10,13 @@
 #include <sys/epoll.h> // -> epoll API for scalable I/O event notification
 #include <errno.h>	   // -> Error number definitions, used for error handling
 #include <stdbool.h>   // -> Boolean type support
+#include <pthread.h>   // -> POSIX threads for multithreading support
 
 #define PORT 8080
 #define BUFFER_SIZE 4096
 #define MAX_EVENTS 64
+#define MAX_TASKS 1024
+#define MAX_WORKERS 4
 
 typedef enum
 {
@@ -33,7 +36,67 @@ typedef struct client
 	size_t write_len;					 // Length of data currently in the write_buffer
 	size_t write_offset;				 // Offset to track how much data has been sent from the write_buffer
 
+	bool in_worker; // Flag to indicate if the client is currently being processed by a worker thread
 } client_t;
+
+typedef struct
+{
+	client_t *client;
+} task_t;
+
+typedef struct
+{
+	task_t tasks[MAX_TASKS];
+
+	int head;
+	int tail;
+	int count;
+
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+} task_queue_t;
+
+task_queue_t task_queue;
+
+void disconnect_client(client_t *client, int epoll_fd)
+{
+	int client_fd = client->fd;
+	epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
+	free(client);
+	close(client_fd);
+}
+
+void push_task(task_queue_t *queue, task_t task, int epoll_fd)
+{
+	pthread_mutex_lock(&queue->mutex);
+	if (queue->count < MAX_TASKS)
+	{
+		queue->tasks[queue->tail] = task;
+		queue->tail = (queue->tail + 1) % MAX_TASKS;
+		queue->count++;
+		pthread_cond_signal(&queue->cond);
+	}
+	else
+	{
+		fprintf(stderr, "Task queue is full\n");
+		disconnect_client(task.client, epoll_fd); // Disconnect the client if the task queue is full
+	}
+	pthread_mutex_unlock(&queue->mutex);
+}
+
+task_t pop_task(task_queue_t *queue)
+{
+	pthread_mutex_lock(&queue->mutex);
+	while (queue->count == 0)
+	{
+		pthread_cond_wait(&queue->cond, &queue->mutex);
+	}
+	task_t task = queue->tasks[queue->head];
+	queue->head = (queue->head + 1) % MAX_TASKS;
+	queue->count--;
+	pthread_mutex_unlock(&queue->mutex);
+	return task;
+}
 
 int enable_epollout(int epoll_fd, client_t *client)
 {
@@ -50,7 +113,7 @@ int enable_epollout(int epoll_fd, client_t *client)
 	return 0;
 }
 
-int disable_epollout(client_t *client, int epoll_fd)
+int disable_epollout(int epoll_fd, client_t *client)
 {
 	struct epoll_event event;
 	event.events = EPOLLIN | EPOLLET; // use edge-triggered mode for the client socket
@@ -82,14 +145,6 @@ int make_socket_non_blocking(int fd)
 	}
 
 	return 0;
-}
-
-void disconnect_client(client_t *client, int epoll_fd)
-{
-	int client_fd = client->fd;
-	epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
-	free(client);
-	close(client_fd);
 }
 
 client_state_t handle_read_client(client_t *client)
@@ -324,6 +379,25 @@ client_state_t handle_write_client(client_t *client, int epoll_fd)
 	return CLIENT_WAITING;
 }
 
+void *worker_thread(void *arg)
+{
+	int epoll_fd = *(int *)arg;
+
+	while (1)
+	{
+		task_t task = pop_task(&task_queue);
+		client_t *client = task.client;
+
+		client_state_t state = build_response(client, epoll_fd);
+		client->in_worker = false; // Mark the client as not being processed by a worker thread
+		if (state == CLIENT_DISCONNECTED)
+		{
+			disconnect_client(client, epoll_fd);
+		}
+	}
+	return NULL;
+}
+
 int main()
 {
 	struct sockaddr_in address; // -> struct sockaddr_in is a structure that contains an internet address. It is used with IPv4 addresses.
@@ -384,13 +458,32 @@ int main()
 		exit(EXIT_FAILURE);
 	}
 
+	// intialize the task queue
+	task_queue.head = 0;
+	task_queue.tail = 0;
+	task_queue.count = 0;
+	pthread_mutex_init(&task_queue.mutex, NULL);
+	pthread_cond_init(&task_queue.cond, NULL);
+
+	// initialize worker threads
+	pthread_t workers[MAX_WORKERS];
+	for (int i = 0; i < MAX_WORKERS; i++)
+	{
+		if (pthread_create(&workers[i], NULL, worker_thread, &epoll_fd) != 0)
+		{
+			perror("pthread_create failed");
+			exit(EXIT_FAILURE);
+		}
+		pthread_detach(workers[i]); // Detach the thread so that it cleans up after itself when it finishes
+	}
+
 	while (1)
 	{
 		struct epoll_event events[MAX_EVENTS];
 		int no_events = epoll_wait(epoll_fd, events, MAX_EVENTS, -1); // wait for events and give no of ready file descriptors, -1 means wait indefinitely
 		if (no_events == -1)
-		{	
-			if(errno == EINTR) // if epoll_wait was interrupted by a signal, we can just continue
+		{
+			if (errno == EINTR) // if epoll_wait was interrupted by a signal, we can just continue
 			{
 				continue;
 			}
@@ -438,6 +531,7 @@ int main()
 						continue;
 					}
 
+					struct epoll_event event;
 					event.events = EPOLLIN | EPOLLET;								 // use edge-triggered mode for the client socket
 					event.data.ptr = new_client;									 // store the client struct pointer in the event data
 					if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &event) == -1) // add the client socket to the epoll instance
@@ -453,7 +547,8 @@ int main()
 				if (events[i].events & (EPOLLERR | EPOLLHUP)) // if the event is an error or hang up event
 				{
 					client_t *client = events[i].data.ptr;
-					disconnect_client(client, epoll_fd);
+					if (!client->in_worker)
+						disconnect_client(client, epoll_fd);
 					continue;
 				}
 
@@ -468,14 +563,15 @@ int main()
 						// No action needed, just wait for more data
 						break;
 					case CLIENT_REQUEST_READY:
-						state = build_response(client, epoll_fd); // build the response for the client
-						if (state == CLIENT_DISCONNECTED)
-						{
-							disconnect_client(client, epoll_fd);
-						}
+						// Push the task to the task queue for worker threads to process
+						task_t task;
+						task.client = client;
+						client->in_worker = true; // Mark the client as being processed by a worker thread
+						push_task(&task_queue, task, epoll_fd);
 						break;
 					case CLIENT_DISCONNECTED:
-						disconnect_client(client, epoll_fd);
+						if (!client->in_worker)
+							disconnect_client(client, epoll_fd);
 						break;
 					}
 				}
@@ -491,7 +587,8 @@ int main()
 						// No action needed, just wait for the socket to be ready for writing
 						break;
 					case CLIENT_DISCONNECTED:
-						disconnect_client(client, epoll_fd);
+						if (!client->in_worker)
+							disconnect_client(client, epoll_fd);
 						break;
 					}
 				}
