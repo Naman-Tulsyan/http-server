@@ -155,7 +155,7 @@ int disable_epollin(int epoll_fd, client_t *client)
 {
 	struct epoll_event event;
 	event.events = EPOLLOUT | EPOLLET; // use edge-triggered mode for the client socket
-	event.data.ptr = client;		  // store the client struct pointer in the event
+	event.data.ptr = client;		   // store the client struct pointer in the event
 
 	if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client->fd, &event) == -1) // modify the client socket in the epoll instance
 	{
@@ -375,7 +375,7 @@ int build_response(client_t *client)
 	return 0;
 }
 
-int handle_write_client(client_t *client, int epoll_fd)
+int handle_write_client(client_t *client)
 {
 	int client_fd = client->fd;
 
@@ -416,7 +416,7 @@ void *worker_thread(void *arg)
 
 		client->state = CLIENT_WRITING; // Update the client state to writing
 
-		if(enable_epollout(epoll_fd, client) == -1)
+		if (enable_epollout(epoll_fd, client) == -1)
 		{
 			reset_client(client);
 			disconnect_client(client, epoll_fd);
@@ -583,7 +583,7 @@ int main()
 				if (events[i].events & EPOLLIN) // if the event is a read event
 				{
 					client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
-					int state = handle_read_client(client); // read data from the client
+					int state = handle_read_client(client);			   // read data from the client
 
 					switch (state)
 					{
@@ -591,11 +591,12 @@ int main()
 						// No action needed, just wait for more data
 						break;
 					case 0:
+					{
 						// Push the task to the task queue for worker threads to process
 						task_t task;
 						task.client = client;
-						client->state = CLIENT_BUILDING_RESPONSE; // Update the client state to building response
-						if(disable_epollin(epoll_fd, client) == -1) // disable EPOLLIN to avoid reading more data while processing the request, also to avoid pushing multiple tasks for the same client to the task queue
+						client->state = CLIENT_BUILDING_RESPONSE;	 // Update the client state to building response
+						if (disable_epollin(epoll_fd, client) == -1) // disable EPOLLIN to avoid reading more data while processing the request, also to avoid pushing multiple tasks for the same client to the task queue
 						{
 							reset_client(client);
 							disconnect_client(client, epoll_fd);
@@ -603,6 +604,7 @@ int main()
 						}
 						push_task(&task_queue, task, epoll_fd);
 						break;
+					}
 					case -1:
 						reset_client(client);
 						disconnect_client(client, epoll_fd);
@@ -612,34 +614,34 @@ int main()
 
 				if (events[i].events & EPOLLOUT) // if the event is a write event
 				{
-					client_t *client = (client_t *)events[i].data.ptr;			  // get the client struct pointer from the event data
-					int state = handle_write_client(client, epoll_fd); // write data to the client
+					client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
+					int state = handle_write_client(client);		   // write data to the client
 
 					switch (state)
 					{
-						case 1:
-							// No action needed, just wait for the next EPOLLOUT event to continue
-							break;
-						case 0:
-							// all data has been sent, reset the client
-							reset_client(client);
-							client->state = CLIENT_READING; // Update the client state to reading
-							if(disable_epollout(epoll_fd, client) == -1) // disable EPOLLOUT to avoid writing more data while waiting for the next request, also to avoid pushing multiple tasks for the same client to the task queue
-							{
-								reset_client(client);
-								disconnect_client(client, epoll_fd);
-							}
-							if(enable_epollin(epoll_fd, client) == -1) // enable EPOLLIN to read the next request from the client
-							{
-								reset_client(client);
-								disconnect_client(client, epoll_fd);
-							}
-							break;
-						case -1:
-							// an error occurred while writing, reset the client and disconnect
+					case 1:
+						// No action needed, just wait for the next EPOLLOUT event to continue
+						break;
+					case 0:
+						// all data has been sent, reset the client
+						reset_client(client);
+						client->state = CLIENT_READING;				  // Update the client state to reading
+						if (disable_epollout(epoll_fd, client) == -1) // disable EPOLLOUT to avoid writing more data while waiting for the next request, also to avoid pushing multiple tasks for the same client to the task queue
+						{
 							reset_client(client);
 							disconnect_client(client, epoll_fd);
-							break;
+						}
+						if (enable_epollin(epoll_fd, client) == -1) // enable EPOLLIN to read the next request from the client
+						{
+							reset_client(client);
+							disconnect_client(client, epoll_fd);
+						}
+						break;
+					case -1:
+						// an error occurred while writing, reset the client and disconnect
+						reset_client(client);
+						disconnect_client(client, epoll_fd);
+						break;
 					}
 				}
 			}
