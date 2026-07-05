@@ -17,6 +17,20 @@
 #define MAX_EVENTS 64
 #define MAX_TASKS 1024
 #define MAX_WORKERS 4
+#define MAX_HEADERS 32
+
+typedef struct {
+	char key[64];
+	char value[256];
+} http_header_t;
+
+typedef struct {
+	char method[16];
+	char path[256];
+	char version[16];
+	http_header_t headers[MAX_HEADERS];
+	int header_count;
+} http_request_t;
 
 typedef enum
 {
@@ -30,6 +44,7 @@ typedef struct client
 {
 	int fd;
 	client_state_t state;
+	bool keep_alive; // Flag to indicate if the connection should be kept alive
 
 	char read_buffer[BUFFER_SIZE * 4]; // Buffer to store incoming data from the client
 	size_t read_len;				   // Length of data currently in the read_buffer
@@ -59,6 +74,99 @@ typedef struct
 
 task_queue_t task_queue;
 
+int parse_request_line(const char *line, http_request_t *request)
+{
+	if (sscanf(line, "%15s %255s %15s", request->method, request->path, request->version) != 3)
+	{
+		return -1; // Failed to parse the request line
+	}
+	return 0; // Successfully parsed the request line
+}
+
+int parse_header_line(const char *line, http_header_t *header)
+{
+	char *colon = strchr(line, ':');
+	if (!colon)
+	{
+		return -1; // Invalid header line
+	}
+
+	size_t key_len = colon - line;
+
+	while(*(colon + 1) == ' ') // Skip any spaces after the colon
+	{
+		colon++;
+	}
+
+	const char *value = colon + 1;
+	size_t value_len = strlen(value);
+
+	if (key_len >= sizeof(header->key) || value_len >= sizeof(header->value))
+	{
+		return -1; // Key or value too long
+	}
+
+	memcpy(header->key, line, key_len);
+	header->key[key_len] = '\0'; // Null-terminate the key
+
+	memcpy(header->value, value, value_len);
+	header->value[value_len] = '\0'; // Null-terminate the value
+
+	return 0; // Successfully parsed the header line
+}
+
+int parse_http_request(const char *request_str, http_request_t *request)
+{
+	char *request_copy = strdup(request_str); // Create a modifiable copy of the request string by dynamically allocating memory for it. This is necessary because strtok modifies the string it processes.
+	if (!request_copy)
+	{	
+		perror("strdup failed");
+		return -1; // Memory allocation failed
+	}
+
+	char *line = strtok(request_copy, "\r\n");
+	if (!line || parse_request_line(line, request) != 0)
+	{
+		free(request_copy);
+		return -1; // Failed to parse the request line
+	}
+
+	request->header_count = 0;
+	while ((line = strtok(NULL, "\r\n")) && request->header_count < MAX_HEADERS)
+	{
+		if (parse_header_line(line, &request->headers[request->header_count]) == 0)
+		{
+			request->header_count++;
+		}
+		else
+		{
+			free(request_copy);
+			return -1; // Stop parsing headers on error
+		}
+	}
+
+	free(request_copy);
+	return 0; // Successfully parsed the HTTP request
+}
+
+const http_header_t *get_header(const http_request_t *request, const char *key)
+{
+	for (int i = 0; i < request->header_count; i++)
+	{
+		if (strcasecmp(request->headers[i].key, key) == 0) // Use strcasecmp for case-insensitive comparison of header keys, as http request headers are not case sensitive
+		{
+			return &request->headers[i]; // Return the header struct if found
+		}
+	}
+	return NULL; // Return NULL if the header is not found
+}
+
+const char *get_header_value(const http_request_t *request, const char *key)
+{
+	const http_header_t *header = get_header(request, key);
+	return header ? header->value : NULL; // Return the header value if found, otherwise return NULL
+}
+
 void reset_client(client_t *client)
 {
 	client->read_len = 0;
@@ -69,6 +177,7 @@ void reset_client(client_t *client)
 void disconnect_client(client_t *client, int epoll_fd)
 {
 	int client_fd = client->fd;
+	printf("Disconnecting client fd %d at memory location %p", client_fd, (void *)client);
 	epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client_fd, NULL); // Remove the client fd from epoll
 	free(client);
 	close(client_fd);
@@ -227,21 +336,49 @@ int handle_read_client(client_t *client)
 	}
 }
 
-int build_response(client_t *client)
+int build_response(client_t *client, const http_request_t *request)
 {
+	bool keep_alive = false;
+	const char *connection_header = get_header_value(request, "Connection");
+	const char *version = request->version;
+	if(strcasecmp(version, "HTTP/1.0") == 0)
+	{
+		if(connection_header != NULL && strcasecmp(connection_header, "keep-alive") == 0)
+		{
+			keep_alive = true;
+		}
+	}
+	else if(strcasecmp(version, "HTTP/1.1") == 0)
+	{
+		keep_alive = true; // HTTP/1.1 defaults to keep-alive unless specified otherwise
+		if(connection_header != NULL && strcasecmp(connection_header, "close") == 0)
+		{
+			keep_alive = false;
+		}
+	}
+	client->keep_alive = keep_alive; // Store the keep-alive status in the client struct
+
 	printf("Received request:\n%s\n", client->read_buffer);
 
-	char method[16] = {0};
-	char path[256] = {0};
-	if (sscanf(client->read_buffer, "%15s %255s", method, path) != 2)
+	printf("Method: %s, Path: %s\n", request->method, request->path);
+
+	if(strcmp(request->method, "GET") != 0)
 	{
-		perror("sscanf failed");
-		return -1;
+		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
+								  "HTTP/1.1 405 Method Not Allowed\r\n"
+								  "Content-Type: text/plain\r\n"
+								  "Content-Length: %ld\r\n"
+								  "\r\n",
+								  strlen("405 Method Not Allowed"));
+
+		snprintf(client->write_buffer + header_len, sizeof(client->write_buffer) - header_len, "405 Method Not Allowed");
+		client->write_len = header_len + strlen("405 Method Not Allowed");
+		client->write_offset = 0;
+
+		return 0;
 	}
 
-	printf("Method: %s, Path: %s\n", method, path);
-
-	if (strstr(path, "..") != NULL)
+	if (strstr(request->path, "..") != NULL)
 	{
 		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
 								  "HTTP/1.1 400 Bad Request\r\n"
@@ -258,17 +395,17 @@ int build_response(client_t *client)
 	}
 
 	char file_path[512] = {0};
-	if (strcmp(path, "/") == 0)
+	if (strcmp(request->path, "/") == 0)
 	{
 		snprintf(file_path, sizeof(file_path), "www/index.html");
 	}
-	else if (strchr(path, '.') == NULL)
+	else if (strchr(request->path, '.') == NULL)
 	{
-		snprintf(file_path, sizeof(file_path), "www%s.html", path);
+		snprintf(file_path, sizeof(file_path), "www%s.html", request->path);
 	}
 	else
 	{
-		snprintf(file_path, sizeof(file_path), "www%s", path);
+		snprintf(file_path, sizeof(file_path), "www%s", request->path);
 	}
 
 	const char *content_type = "text/plain"; // default content type
@@ -399,17 +536,28 @@ int handle_write_client(client_t *client)
 
 void *worker_thread(void *arg)
 {
-	int epoll_fd = *(int *)arg;
+	int *epoll_fd_ptr = (int *)arg;
+	int epoll_fd = *epoll_fd_ptr;
 
 	while (1)
 	{
 		task_t task = pop_task(&task_queue);
 		client_t *client = task.client;
 
-		int state = build_response(client);
+		http_request_t request = {0};
+		if (parse_http_request(client->read_buffer, &request) == -1)
+		{
+			reset_client(client);
+			printf("Failed to parse HTTP request for client fd %d, disconnecting\n", client->fd);
+			disconnect_client(client, epoll_fd);
+			continue;
+		}
+
+		int state = build_response(client, &request);
 		if (state == -1)
 		{
 			reset_client(client);
+			printf("Failed to build response for client fd %d, disconnecting\n", client->fd);
 			disconnect_client(client, epoll_fd);
 			continue;
 		}
@@ -419,6 +567,7 @@ void *worker_thread(void *arg)
 		if (enable_epollout(epoll_fd, client) == -1)
 		{
 			reset_client(client);
+			printf("Failed to enable EPOLLOUT for client fd %d, disconnecting\n", client->fd);
 			disconnect_client(client, epoll_fd);
 		}
 	}
@@ -572,10 +721,11 @@ int main()
 			}
 			else // if the event is on a client socket, it means there is data to read from the client
 			{
-				if (events[i].events & (EPOLLERR | EPOLLHUP)) // if the event is an error or hang up event
+				if (events[i].events & (EPOLLERR)) // if the event is an error or hang up event
 				{
 					client_t *client = events[i].data.ptr;
 					reset_client(client);
+					printf("EPOLLERR event for client fd %d, disconnecting\n", client->fd);
 					disconnect_client(client, epoll_fd);
 					continue;
 				}
@@ -584,6 +734,11 @@ int main()
 				{
 					client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
 					int state = handle_read_client(client);			   // read data from the client
+					
+					if(client->state != CLIENT_READING) // if the client state is not reading, it means the client has been disconnected, so we can skip processing this event
+					{
+						continue;
+					}
 
 					switch (state)
 					{
@@ -598,6 +753,7 @@ int main()
 						client->state = CLIENT_BUILDING_RESPONSE;	 // Update the client state to building response
 						if (disable_epollin(epoll_fd, client) == -1) // disable EPOLLIN to avoid reading more data while processing the request, also to avoid pushing multiple tasks for the same client to the task queue
 						{
+							printf("Failed to disable EPOLLIN for client fd %d, disconnecting\n", client->fd);
 							reset_client(client);
 							disconnect_client(client, epoll_fd);
 							break;
@@ -606,6 +762,7 @@ int main()
 						break;
 					}
 					case -1:
+						printf("Failed to handle read for client fd %d, disconnecting\n", client->fd);
 						reset_client(client);
 						disconnect_client(client, epoll_fd);
 						break;
@@ -617,6 +774,11 @@ int main()
 					client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
 					int state = handle_write_client(client);		   // write data to the client
 
+					if(client->state != CLIENT_WRITING) // if the client state is not writing, it means the client has been disconnected, so we can skip processing this event
+					{
+						continue;
+					}
+
 					switch (state)
 					{
 					case 1:
@@ -624,15 +786,25 @@ int main()
 						break;
 					case 0:
 						// all data has been sent, reset the client
+						if(!client->keep_alive) // if the connection is not keep-alive, disconnect the client
+						{
+							reset_client(client);
+							disconnect_client(client, epoll_fd);
+							break;
+						}
+
 						reset_client(client);
 						client->state = CLIENT_READING;				  // Update the client state to reading
 						if (disable_epollout(epoll_fd, client) == -1) // disable EPOLLOUT to avoid writing more data while waiting for the next request, also to avoid pushing multiple tasks for the same client to the task queue
 						{
+							printf("Failed to disable EPOLLOUT for client fd %d, disconnecting\n", client->fd);
 							reset_client(client);
 							disconnect_client(client, epoll_fd);
+							break;
 						}
 						if (enable_epollin(epoll_fd, client) == -1) // enable EPOLLIN to read the next request from the client
 						{
+							printf("Failed to enable EPOLLIN for client fd %d, disconnecting\n", client->fd);
 							reset_client(client);
 							disconnect_client(client, epoll_fd);
 						}
