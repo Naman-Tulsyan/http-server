@@ -11,6 +11,7 @@
 #include <errno.h>	   // -> Error number definitions, used for error handling
 #include <stdbool.h>   // -> Boolean type support
 #include <pthread.h>   // -> POSIX threads for multithreading support
+#include <stdatomic.h> // -> Atomic operations for thread-safe counters and flags
 
 #define PORT 8080
 #define BUFFER_SIZE 4096
@@ -19,12 +20,14 @@
 #define MAX_WORKERS 4
 #define MAX_HEADERS 32
 
-typedef struct {
+typedef struct
+{
 	char key[64];
 	char value[256];
 } http_header_t;
 
-typedef struct {
+typedef struct
+{
 	char method[16];
 	char path[256];
 	char version[16];
@@ -43,7 +46,7 @@ typedef enum
 typedef struct client
 {
 	int fd;
-	client_state_t state;
+	_Atomic client_state_t state;
 	bool keep_alive; // Flag to indicate if the connection should be kept alive
 
 	char read_buffer[BUFFER_SIZE * 4]; // Buffer to store incoming data from the client
@@ -93,12 +96,12 @@ int parse_header_line(const char *line, http_header_t *header)
 
 	size_t key_len = colon - line;
 
-	while(*(colon + 1) == ' ') // Skip any spaces after the colon
+	const char *value = colon + 1;
+	while (*value == ' ') // Skip any spaces after the colon
 	{
-		colon++;
+		value++;
 	}
 
-	const char *value = colon + 1;
 	size_t value_len = strlen(value);
 
 	if (key_len >= sizeof(header->key) || value_len >= sizeof(header->value))
@@ -119,7 +122,7 @@ int parse_http_request(const char *request_str, http_request_t *request)
 {
 	char *request_copy = strdup(request_str); // Create a modifiable copy of the request string by dynamically allocating memory for it. This is necessary because strtok modifies the string it processes.
 	if (!request_copy)
-	{	
+	{
 		perror("strdup failed");
 		return -1; // Memory allocation failed
 	}
@@ -192,13 +195,14 @@ void push_task(task_queue_t *queue, task_t task, int epoll_fd)
 		queue->tail = (queue->tail + 1) % MAX_TASKS;
 		queue->count++;
 		pthread_cond_signal(&queue->cond);
+		pthread_mutex_unlock(&queue->mutex);
 	}
 	else
 	{
+		pthread_mutex_unlock(&queue->mutex);
 		fprintf(stderr, "Task queue is full\n");
 		disconnect_client(task.client, epoll_fd); // Disconnect the client if the task queue is full
 	}
-	pthread_mutex_unlock(&queue->mutex);
 }
 
 task_t pop_task(task_queue_t *queue)
@@ -331,7 +335,7 @@ int handle_read_client(client_t *client)
 
 		else if (bytes_read == 0) // Client closed the connection
 		{
-			return -1;
+			return -2; // Indicate that the client has closed the connection
 		}
 	}
 }
@@ -341,17 +345,17 @@ int build_response(client_t *client, const http_request_t *request)
 	bool keep_alive = false;
 	const char *connection_header = get_header_value(request, "Connection");
 	const char *version = request->version;
-	if(strcasecmp(version, "HTTP/1.0") == 0)
+	if (strcasecmp(version, "HTTP/1.0") == 0)
 	{
-		if(connection_header != NULL && strcasecmp(connection_header, "keep-alive") == 0)
+		if (connection_header != NULL && strcasecmp(connection_header, "keep-alive") == 0)
 		{
 			keep_alive = true;
 		}
 	}
-	else if(strcasecmp(version, "HTTP/1.1") == 0)
+	else if (strcasecmp(version, "HTTP/1.1") == 0)
 	{
 		keep_alive = true; // HTTP/1.1 defaults to keep-alive unless specified otherwise
-		if(connection_header != NULL && strcasecmp(connection_header, "close") == 0)
+		if (connection_header != NULL && strcasecmp(connection_header, "close") == 0)
 		{
 			keep_alive = false;
 		}
@@ -362,7 +366,7 @@ int build_response(client_t *client, const http_request_t *request)
 
 	printf("Method: %s, Path: %s\n", request->method, request->path);
 
-	if(strcmp(request->method, "GET") != 0)
+	if (strcmp(request->method, "GET") != 0)
 	{
 		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
 								  "HTTP/1.1 405 Method Not Allowed\r\n"
@@ -549,7 +553,13 @@ void *worker_thread(void *arg)
 		{
 			reset_client(client);
 			printf("Failed to parse HTTP request for client fd %d, disconnecting\n", client->fd);
-			disconnect_client(client, epoll_fd);
+			client->state = CLIENT_CLOSING; // Update the client state to closing
+			if (enable_epollout(epoll_fd, client) == -1)
+			{
+				reset_client(client);
+				printf("Failed to enable EPOLLOUT for client fd %d, disconnecting\n", client->fd);
+				client->state = CLIENT_CLOSING; // Update the client state to closing
+			}
 			continue;
 		}
 
@@ -558,7 +568,13 @@ void *worker_thread(void *arg)
 		{
 			reset_client(client);
 			printf("Failed to build response for client fd %d, disconnecting\n", client->fd);
-			disconnect_client(client, epoll_fd);
+			client->state = CLIENT_CLOSING; // Update the client state to closing
+			if (enable_epollout(epoll_fd, client) == -1)
+			{
+				reset_client(client);
+				printf("Failed to enable EPOLLOUT for client fd %d, disconnecting\n", client->fd);
+				client->state = CLIENT_CLOSING; // Update the client state to closing
+			}
 			continue;
 		}
 
@@ -568,7 +584,7 @@ void *worker_thread(void *arg)
 		{
 			reset_client(client);
 			printf("Failed to enable EPOLLOUT for client fd %d, disconnecting\n", client->fd);
-			disconnect_client(client, epoll_fd);
+			client->state = CLIENT_CLOSING; // Update the client state to closing
 		}
 	}
 	return NULL;
@@ -641,11 +657,19 @@ int main()
 	pthread_mutex_init(&task_queue.mutex, NULL);
 	pthread_cond_init(&task_queue.cond, NULL);
 
+	int *epoll_fd_ptr = malloc(sizeof(int));
+	if (epoll_fd_ptr == NULL)
+	{
+		perror("malloc failed");
+		exit(EXIT_FAILURE);
+	}
+	*epoll_fd_ptr = epoll_fd;
+
 	// initialize worker threads
 	pthread_t workers[MAX_WORKERS];
 	for (int i = 0; i < MAX_WORKERS; i++)
 	{
-		if (pthread_create(&workers[i], NULL, worker_thread, &epoll_fd) != 0)
+		if (pthread_create(&workers[i], NULL, worker_thread, epoll_fd_ptr) != 0)
 		{
 			perror("pthread_create failed");
 			exit(EXIT_FAILURE);
@@ -719,23 +743,28 @@ int main()
 					}
 				}
 			}
-			else // if the event is on a client socket, it means there is data to read from the client
+			else // if the event is on a client socket, it means the client has sent data or is ready to receive data
 			{
-				if (events[i].events & (EPOLLERR)) // if the event is an error or hang up event
+				client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
+				if (client->state == CLIENT_CLOSING)			   // if the client state is closing, it means the client has been disconnected, so we can skip processing this event
 				{
-					client_t *client = events[i].data.ptr;
+					printf("Client fd %d is in closing state, disconnecting\n", client->fd);
+					disconnect_client(client, epoll_fd);
+					continue;
+				}
+				if (events[i].events & (EPOLLERR | EPOLLHUP)) // if the event is an error or hang up event
+				{
 					reset_client(client);
-					printf("EPOLLERR event for client fd %d, disconnecting\n", client->fd);
+					printf("EPOLLERR or EPOLLHUP event for client fd %d, disconnecting\n", client->fd);
 					disconnect_client(client, epoll_fd);
 					continue;
 				}
 
 				if (events[i].events & EPOLLIN) // if the event is a read event
 				{
-					client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
-					int state = handle_read_client(client);			   // read data from the client
-					
-					if(client->state != CLIENT_READING) // if the client state is not reading, it means the client has been disconnected, so we can skip processing this event
+					int state = handle_read_client(client); // read data from the client
+
+					if (client->state != CLIENT_READING) // if the client state is not reading, it means the client has been disconnected, so we can skip processing this event
 					{
 						continue;
 					}
@@ -771,10 +800,9 @@ int main()
 
 				if (events[i].events & EPOLLOUT) // if the event is a write event
 				{
-					client_t *client = (client_t *)events[i].data.ptr; // get the client struct pointer from the event data
-					int state = handle_write_client(client);		   // write data to the client
+					int state = handle_write_client(client); // write data to the client
 
-					if(client->state != CLIENT_WRITING) // if the client state is not writing, it means the client has been disconnected, so we can skip processing this event
+					if (client->state != CLIENT_WRITING) // if the client state is not writing, it means the client has been disconnected, so we can skip processing this event
 					{
 						continue;
 					}
@@ -786,9 +814,8 @@ int main()
 						break;
 					case 0:
 						// all data has been sent, reset the client
-						if(!client->keep_alive) // if the connection is not keep-alive, disconnect the client
+						if (!client->keep_alive) // if the connection is not keep-alive, disconnect the client
 						{
-							reset_client(client);
 							disconnect_client(client, epoll_fd);
 							break;
 						}
@@ -798,20 +825,21 @@ int main()
 						if (disable_epollout(epoll_fd, client) == -1) // disable EPOLLOUT to avoid writing more data while waiting for the next request, also to avoid pushing multiple tasks for the same client to the task queue
 						{
 							printf("Failed to disable EPOLLOUT for client fd %d, disconnecting\n", client->fd);
-							reset_client(client);
 							disconnect_client(client, epoll_fd);
 							break;
 						}
 						if (enable_epollin(epoll_fd, client) == -1) // enable EPOLLIN to read the next request from the client
 						{
 							printf("Failed to enable EPOLLIN for client fd %d, disconnecting\n", client->fd);
-							reset_client(client);
 							disconnect_client(client, epoll_fd);
 						}
 						break;
 					case -1:
 						// an error occurred while writing, reset the client and disconnect
-						reset_client(client);
+						disconnect_client(client, epoll_fd);
+						break;
+					case -2:
+						// client closed the connection, reset the client and disconnect
 						disconnect_client(client, epoll_fd);
 						break;
 					}
