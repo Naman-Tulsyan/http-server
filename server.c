@@ -370,9 +370,12 @@ int build_response(client_t *client, const http_request_t *request)
 	{
 		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
 								  "HTTP/1.1 405 Method Not Allowed\r\n"
+								  "Server: namantulsyanserver/1.0\r\n"
+								  "Connection: %s\r\n"
 								  "Content-Type: text/plain\r\n"
 								  "Content-Length: %ld\r\n"
 								  "\r\n",
+								  keep_alive ? "keep-alive" : "close",
 								  strlen("405 Method Not Allowed"));
 
 		snprintf(client->write_buffer + header_len, sizeof(client->write_buffer) - header_len, "405 Method Not Allowed");
@@ -386,9 +389,12 @@ int build_response(client_t *client, const http_request_t *request)
 	{
 		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
 								  "HTTP/1.1 400 Bad Request\r\n"
+								  "Server: namantulsyanserver/1.0\r\n"
+								  "Connection: %s\r\n"
 								  "Content-Type: text/plain\r\n"
 								  "Content-Length: %ld\r\n"
 								  "\r\n",
+								  keep_alive ? "keep-alive" : "close",
 								  strlen("400 Bad Request"));
 
 		snprintf(client->write_buffer + header_len, sizeof(client->write_buffer) - header_len, "400 Bad Request");
@@ -456,9 +462,12 @@ int build_response(client_t *client, const http_request_t *request)
 		perror("fopen failed");
 		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
 								  "HTTP/1.1 404 Not Found\r\n"
+								  "Server: namantulsyanserver/1.0\r\n"
+								  "Connection: %s\r\n"
 								  "Content-Type: text/plain\r\n"
 								  "Content-Length: %ld\r\n"
 								  "\r\n",
+								  keep_alive ? "keep-alive" : "close",
 								  strlen("404 Not Found"));
 		snprintf(client->write_buffer + header_len, sizeof(client->write_buffer) - header_len, "404 Not Found");
 		client->write_len = header_len + strlen("404 Not Found");
@@ -497,9 +506,12 @@ int build_response(client_t *client, const http_request_t *request)
 
 		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),
 								  "HTTP/1.1 200 OK\r\n"
+								  "Server: namantulsyanserver/1.0\r\n"
+								  "Connection: %s\r\n"
 								  "Content-Type: %s\r\n"
 								  "Content-Length: %ld\r\n"
 								  "\r\n",
+								  keep_alive ? "keep-alive" : "close",
 								  content_type, file_size);
 		if (header_len < 0 || header_len >= (int)sizeof(client->write_buffer))
 		{
