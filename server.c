@@ -362,10 +362,6 @@ int build_response(client_t *client, const http_request_t *request)
 	}
 	client->keep_alive = keep_alive; // Store the keep-alive status in the client struct
 
-	printf("Received request:\n%s\n", client->read_buffer);
-
-	printf("Method: %s, Path: %s\n", request->method, request->path);
-
 	if (strcmp(request->method, "GET") != 0)
 	{
 		int header_len = snprintf(client->write_buffer, sizeof(client->write_buffer),

@@ -1,11 +1,3 @@
-Day 1-2: raw socket → accept one client → parse a basic GET request → return a static response. This alone teaches you the request lifecycle.
-Day 3-4: multi-client handling — start with fork() or one-thread-per-connection so you understand why it doesn't scale, then move to epoll
-Day 5-6: thread pool + keep-alive + basic routing (serve different paths/files)
-Day 7: chunked transfer encoding + simple logging
-Day 8: benchmark with wrk, compare against nginx, write down numbers
-Day 9: buffer/cleanup, README, push to GitHub
-
-
 
 ### What you're building, in one sentence
 - A multi-client HTTP/1.1 server in C, built directly on raw sockets — no frameworks — that can serve real web pages, handle thousands of concurrent connections efficiently, and has benchmark numbers to prove it.
@@ -20,18 +12,6 @@ By the end, your server will:
 - Support persistent connections (keep-alive) instead of closing after every request
 - Use a thread pool so CPU-heavy work doesn't block other clients
 - Have benchmark numbers (requests/sec, latency under load) comparing it to nginx
-
-### That feature list is your resume bullet points later — each one becomes a line.
-
-- Day 1 (today)socket() → bind() → listen() → accept() → read request → send hardcoded HTML backThe 4-function lifecycle, file descriptors, blocking calls
-- Day 2Parse the request line (GET /path HTTP/1.1) — extract method + path with sscanf/string functions. Serve different text for / vs /aboutString parsing in C, basic routing
-- Day 3Serve actual files from disk (fopen/fread) instead of hardcoded strings. Add proper Content-Type based on file extensionFile I/O, MIME types
-- Day 4Hit the wall: try connecting 2 browser tabs at once, watch the 2nd one hang. Learn why. Rewrite using epoll_create, epoll_ctl, epoll_waitEvent-driven I/O, the actual mechanism behind Node's event loop
-- Day 5Finish epoll version — handle multiple clients concurrently, non-blocking socketsNon-blocking I/O, edge cases (partial reads/writes)
-- Day 6Add a thread pool: worker threads pick up parsed requests so one slow client can't block othersThreads, mutexes, producer-consumer queue
-- Day 7Keep-alive support — don't close connection after one request; handle multiple requests per connectionHTTP/1.1 connection semantics, Connection header
-- Day 8Benchmark: install wrk, run load tests against your server and against nginx, record numbers (req/sec, p99 latency)Performance measurement, what "fast" actually means
-- Day 9Polish: error handling (404s, malformed requests), clean up code, write README with architecture diagram + benchmark table, push to GitHubDocumentation, the resume-facing artifact
 
 
 ## Q. What is C10k problem?
